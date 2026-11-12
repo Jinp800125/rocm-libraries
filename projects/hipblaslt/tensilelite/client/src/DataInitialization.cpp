@@ -3395,6 +3395,29 @@ namespace TensileLite
                                                    permuted.getDesc().flattenSize(),
                                                    hipMemcpyHostToDevice);
                         }
+
+                        // prepareGPUInputs() runs before every run of every solution, and the
+                        // generic pad/permute above costs ~0.4s per scale tensor at 12800x800,
+                        // which dominated MX tuning time. The result depends only on desc and
+                        // MX, so tag it like initializeMXData does; later runs of this problem
+                        // then hit the cache branch above. Kernels asking for canonical scales
+                        // (mxScaleFormat == 0) and descriptor changes still invalidate the tag.
+                        // gfx950 is left out because its preswizzle also depends on the MI shape.
+                        // Rotating buffers do not copy MXSA/MXSB (createRotatingInput), so every
+                        // rotating slot reads this same gpuInput.current, refreshed from
+                        // gpuInput.valid by copyInputs() each run.
+                        //
+                        // prepareGPUInputs() 在每個 solution 的每次執行前都會被呼叫，上面通用的
+                        // pad/permute 在 12800x800 的 scale 上每個 tensor 約 0.4 秒，是 MX tuning
+                        // 變慢的主因。重排結果只跟 desc 和 MX block 有關，所以跟 initializeMXData
+                        // 一樣記下 descriptor，同一個 problem 之後的執行就會命中上面的快取分支。
+                        // kernel 要原始排列 (mxScaleFormat == 0) 或 descriptor 改變時，快取會被清掉。
+                        // gfx950 的 preswizzle 還跟 MI 形狀有關，所以不套用。
+                        // 注意：rotating buffer 不會複製 MXSA/MXSB (見 createRotatingInput)，所有
+                        // rotating 槽位都讀同一份 gpuInput.current，每次執行由 copyInputs() 從
+                        // gpuInput.valid 更新。
+                        if(m_mxScaleLayout == MXScaleLayout::GFX1250)
+                            m_mxSwizzledDescriptor[i] = desc;
                     }
                 }
                 else
@@ -3675,6 +3698,16 @@ namespace TensileLite
                                               int64_t&                      offset,
                                               hipStream_t                   stream)
         {
+            // MX block scales (mxsa/mxsb) are not rotated: they keep the pointers copied
+            // from inputs, so every slot reads the same scale buffer and it may stay
+            // L2-resident across runs, making MX scale reads look cheaper than in real use.
+            // getRotatingSize() does not count them either. (scaleA/scaleB below are the
+            // per-tensor scales, not MX scales.)
+            //
+            // MX block scale (mxsa/mxsb) 不會被 rotate：它們沿用 inputs 的指標，所有槽位都讀
+            // 同一份 scale，多次執行之間可能一直留在 L2，MX scale 的讀取時間會比實際使用時偏樂觀。
+            // getRotatingSize() 也沒有把它們算進去。(下面的 scaleA/scaleB 是 per-tensor scale，
+            // 不是 MX scale。)
             ContractionInputs newInputs = inputs;
             newInputs.a                 = copyRotatingInput(
                 newInputs.a,
