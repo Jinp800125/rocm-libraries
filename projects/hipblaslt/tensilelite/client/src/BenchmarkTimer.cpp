@@ -32,11 +32,15 @@
 
 #include "Reference.hpp"
 
+#include <Tensile/AMDGPU.hpp>
 #include <Tensile/hip/HipUtils.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <csignal>
 #include <cstddef>
+#include <cstdlib>
+#include <iostream>
 #include <thread>
 
 namespace {
@@ -114,6 +118,16 @@ namespace {
         totalBytes += bytesA + bytesB + bytesD;
         return totalBytes;
     }
+
+    double envDouble(char const* name, double fallback)
+    {
+        char const* env = std::getenv(name);
+        if(env == nullptr || *env == '\0')
+            return fallback;
+        char*  end   = nullptr;
+        double value = std::strtod(env, &end);
+        return end != env ? value : fallback;
+    }
 }
 
 
@@ -137,6 +151,9 @@ namespace TensileLite
             , m_numEnqueuesPerSolution(m_numEnqueuesPerSync * m_numSyncsPerBenchmark)
             , m_useGPUTimer(args["use-gpu-timer"].as<bool>())
             , m_sleepPercent(args["sleep-percent"].as<int>())
+            , m_areaScale(envDouble("TENSILE_STEP2_AREA_SCALE", 0) != 0)
+            , m_areaMinIters(std::max(1.0, envDouble("TENSILE_STEP2_MIN_ITERS", 50)))
+            , m_areaMinWarmups(std::max(0.0, envDouble("TENSILE_STEP2_MIN_WARMUPS", 10)))
             , m_timeInSolution(0)
             , m_totalGPUTime(0)
             , m_currentBestWarmUpTime(std::numeric_limits<double>::max())
@@ -178,6 +195,47 @@ namespace TensileLite
             m_currentBestWarmUpTime = double_millis(std::numeric_limits<double>::max());
             m_numSolutionSkip       = 0;
             m_currSolutionIdx       = -1; // init
+
+            m_scaledWarmups         = 0;
+            m_scaledEnqueuesPerSync = 0;
+            if(m_areaScale)
+            {
+                double ratio = areaRatio();
+                if(ratio > 1.0)
+                    applyAreaScale(1.0 / ratio);
+            }
+        }
+
+        double BenchmarkTimer::areaRatio() const
+        {
+            ContractionProblemGemm const* gemm = dynamic_cast<ContractionProblemGemm*>(m_problem);
+            if(auto grouped = dynamic_cast<ContractionProblemGroupedGemm*>(m_problem))
+                gemm = grouped->gemms.empty() ? nullptr : &grouped->gemms[0];
+            AMDGPU const* pAMDGPU = dynamic_cast<AMDGPU const*>(&m_hardware);
+            if(gemm == nullptr || pAMDGPU == nullptr || pAMDGPU->computeUnitCount == 0)
+                return 0.0;
+
+            double area = double(gemm->freeSizeA(0)) * gemm->freeSizeB(0) * gemm->batchSize(0);
+            return area / (double(pAMDGPU->computeUnitCount) * 256.0 * 256.0);
+        }
+
+        void BenchmarkTimer::applyAreaScale(double scale)
+        {
+            size_t syncs     = std::max(1, m_numSyncsPerBenchmark);
+            size_t fullIters = syncs * fullEnqueuesPerSync();
+            size_t fullWarm  = m_numWarmups > 0 ? static_cast<size_t>(m_numWarmups) : 0;
+            if(fullIters == 0)
+                return;
+
+            auto scaled = [scale](size_t full, size_t lo) {
+                double n = std::ceil(full * std::min(scale, 1.0));
+                return std::min(full, std::max(lo, static_cast<size_t>(n)));
+            };
+            m_scaledEnqueuesPerSync = CeilDivide(scaled(fullIters, m_areaMinIters), syncs);
+            m_scaledWarmups         = fullWarm ? scaled(fullWarm, m_areaMinWarmups) : 0;
+
+            std::cout << "STEP2 area scale " << scale << " -> warmups: " << m_scaledWarmups
+                      << ", iterations: " << m_scaledEnqueuesPerSync * syncs << std::endl;
         }
 
         void BenchmarkTimer::postProblem()
@@ -327,19 +385,25 @@ namespace TensileLite
         bool BenchmarkTimer::needMoreRunsInSolution() const
         {
             bool sol_is_skipped = (m_skiprun_from_map || m_skip_slow_solution);
-            return m_numEnqueuesInSolution < m_numEnqueuesPerSolution && !sol_is_skipped;
+            int  target         = m_scaledEnqueuesPerSync
+                                      ? int(m_scaledEnqueuesPerSync) * std::max(1, m_numSyncsPerBenchmark)
+                                      : m_numEnqueuesPerSolution;
+            return m_numEnqueuesInSolution < target && !sol_is_skipped;
         }
 
         size_t BenchmarkTimer::numWarmupRuns()
         {
-            return m_numWarmups;
+            return m_scaledEnqueuesPerSync ? m_scaledWarmups : m_numWarmups;
         }
 
         void BenchmarkTimer::setNumWarmupRuns(size_t count)
         {
-            if(count < m_numWarmups)
+            size_t expected = m_scaledEnqueuesPerSync ? m_scaledWarmups
+                              : m_numWarmups > 0      ? static_cast<size_t>(m_numWarmups)
+                                                      : 0;
+            if(count < expected)
                 throw std::runtime_error(concatenate(
-                    "Expected at least", m_numWarmups, " warmup runs, got ", count, "."));
+                    "Expected at least", expected, " warmup runs, got ", count, "."));
         }
 
         void BenchmarkTimer::preWarmup()
@@ -421,6 +485,13 @@ namespace TensileLite
             // 2. m_skip_slow_solution
             if(m_skiprun_from_map || m_skip_slow_solution)
                 return 0;
+            if(m_scaledEnqueuesPerSync)
+                return m_scaledEnqueuesPerSync;
+            return fullEnqueuesPerSync();
+        }
+
+        size_t BenchmarkTimer::fullEnqueuesPerSync()
+        {
             size_t enqueuesByFlops = 0;
             if(m_minFlopsPerSync > 0)
             {

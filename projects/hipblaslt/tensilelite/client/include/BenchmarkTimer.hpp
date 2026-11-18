@@ -109,6 +109,10 @@ namespace TensileLite
             ContractionProblem* deviceProblem() const;
             ClientProblemFactory const* m_split = nullptr;
 
+            size_t fullEnqueuesPerSync();
+            double areaRatio() const;
+            void   applyAreaScale(double scale);
+
             const int    m_numWarmups;
             const int    m_numBenchmarks;
             const int    m_numEnqueuesPerSync;
@@ -122,6 +126,14 @@ namespace TensileLite
             const int  m_sleepPercent;
 
             int m_numBenchmarksRun = 0;
+
+            // TENSILE_STEP2_AREA_SCALE=1：M*N*B <= CU*256*256 維持原本次數；超過時 warmup/iteration
+            // 乘上 CU*256*256 / (M*N*B)，下限為 TENSILE_STEP2_MIN_ITERS / TENSILE_STEP2_MIN_WARMUPS。
+            const bool   m_areaScale;
+            const size_t m_areaMinIters;
+            const size_t m_areaMinWarmups;
+            size_t       m_scaledWarmups         = 0;
+            size_t       m_scaledEnqueuesPerSync = 0; // 0 = 這個 problem 沒有縮放
 
             Hardware const&      m_hardware;
             ContractionProblem*  m_problem;
