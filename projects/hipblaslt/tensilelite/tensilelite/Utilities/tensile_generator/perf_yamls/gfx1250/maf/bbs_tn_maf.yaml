@@ -28,6 +28,7 @@ GlobalParameters:
   PrintLevel: 2
   SkipSlowSolutionRatio: 0.0
   RotatingBufferSize: 256
+  # ForceRedoBenchmarkProblems: False
 
 BenchmarkProblems:
   -
@@ -103,3 +104,7 @@ BenchmarkProblems:
       BenchmarkFinalParameters:
         - ProblemSizes:
           - Exact: [4096, 4096, 1, 65536]
++LibraryLogic:
++  ScheduleName: "gfx1250"
++  ArchitectureName: "gfx1250"
++  DeviceNames: ["Device 73f0"]
