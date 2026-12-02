@@ -1045,7 +1045,9 @@ namespace TensileLite
                             numAllocatedElements = getSwizzledMXTensorNumAllocatedElements(problem.tensors()[i], dimk, unrollMajor);
                         }
 
-                        pristine.maxElements = std::max(pristine.maxElements, numAllocatedElements);
+                        // beta == 0: the kernel never reads C, so it needs no pristine copy
+                        if(!(i == ContractionProblemGemm::TENSOR::C && problem.beta() == 0.0))
+                            pristine.maxElements = std::max(pristine.maxElements, numAllocatedElements);
 
                         if(m_vdata[i].name.empty())
                         {
