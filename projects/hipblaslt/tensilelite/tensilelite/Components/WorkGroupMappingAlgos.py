@@ -424,9 +424,9 @@ def ClusterAIDRemap(writer, kernel, sgprWGM):
     xcc = (c + s) % 8 for a fixed starting XCC s and (aid, j) is a bijection onto
     {0,1} x [0, Nf/2).
 
-    The grid is split along N (both GL2s read all of A, B is read once) or along M: for a
-    whole-cluster grid with exactly one of Cx, Cy odd, along the even one so the halves stay
-    whole; otherwise whichever duplicates the smaller operand. With S clusters along the split
+    The grid is split along N (both GL2s read all of A, B is read once) or along M, whichever
+    duplicates the smaller operand; an odd number of clusters along the split dim is handled by
+    the middle row below. With S clusters along the split
     dim and F along the other, AID a owns the S0 x F rectangle at a*(S - S0), S0 = S // 2,
     R = S0*F. j < R lands in that rectangle at index j. The rest goes to a pool, in order:
     AID0 then AID1 overflow (j - R, when Nf/2 > R), then the last Nc % 8 clusters; the pool
@@ -438,8 +438,8 @@ def ClusterAIDRemap(writer, kernel, sgprWGM):
     banded dim and Lq along the other, b = j // (H*Lq), r = j % (H*Lq), h = min(H, Lp - b*H):
     p = b*H + r % h, q = r // h. Peer positions inside a cluster are kept.
 
-    For a whole-cluster grid with Nc % 8 == 0 there is no pool and this is the plain half
-    split. Otherwise a cluster can move between the boundary and the interior, so the padded
+    For a whole-cluster grid with Nc % 8 == 0 and an even S there is no pool and this is the
+    plain half split. Otherwise a cluster can move between the boundary and the interior, so the padded
     work-groups exit here at their remapped position (clusterPadEarlyExit leaves them alive
     while the remap runs) and the multicast masks reduced to the real peers in the prologue
     are recomputed for the remapped position.
@@ -455,8 +455,6 @@ def ClusterAIDRemap(writer, kernel, sgprWGM):
 
     module.addComment1("remap clusters onto AIDs: one contiguous half of the cluster grid per GL2")
     labelEnd      = Label(writer.labels.getNameInc("ClusterAIDRemapEnd"), "")
-    labelBySize   = Label(writer.labels.getNameInc("ClusterAIDSplitBySize"), "")
-    labelSplit    = Label(writer.labels.getNameInc("ClusterAIDSplitChosen"), "")
     labelLeftover = Label(writer.labels.getNameInc("ClusterAIDLeftover"), "")
     labelPool     = Label(writer.labels.getNameInc("ClusterAIDPool"), "")
     labelRect     = Label(writer.labels.getNameInc("ClusterAIDRect"), "")
@@ -493,23 +491,10 @@ def ClusterAIDRemap(writer, kernel, sgprWGM):
         module.add(SAndB32(dst=sgpr(sX), src0=sgpr(sX), src1=hex(numXCC - 1), comment="xcc from hardware"))
 
         # ---- split dim: sSM = 0 split N (along cy), 1 split M (along cx) ----
-        module.add(SAndB32(dst=sgpr(sT), src0=sgpr("NumWorkGroups0"), src1=hex(cs - 1), comment="tilesM % Cs"))
-        module.add(SAndB32(dst=sgpr(sSM), src0=sgpr("NumWorkGroups1"), src1=hex(ck - 1), comment="tilesN % Ck"))
-        module.add(SOrB32(dst=sgpr(sT), src0=sgpr(sT), src1=sgpr(sSM)))
-        module.add(SCmpEQU32(src0=sgpr(sT), src1=0, comment="grid is whole clusters?"))
-        module.add(SCBranchSCC0(labelName=labelBySize.getLabelName()))
-        module.add(SXorB32(dst=sgpr(sT), src0=sgpr(sCx), src1=sgpr(sCy)))
-        module.add(SAndB32(dst=sgpr(sT), src0=sgpr(sT), src1=1))
-        module.add(SCmpEQU32(src0=sgpr(sT), src1=1, comment="exactly one of Cx, Cy odd?"))
-        module.add(SCBranchSCC0(labelName=labelBySize.getLabelName()))
-        module.add(SAndB32(dst=sgpr(sSM), src0=sgpr(sCy), src1=1, comment="split along the even one: M if Cy is odd"))
-        module.add(SBranch(labelName=labelSplit.getLabelName()))
-        module.add(labelBySize)
         module.add(SMulI32(dst=sgpr(sT), src0=sgpr("NumWorkGroups0"), src1=kernel["MacroTile0"], comment="M (A rows)"))
         module.add(SMulI32(dst=sgpr(sSM), src0=sgpr("NumWorkGroups1"), src1=kernel["MacroTile1"], comment="N (B cols)"))
         module.add(SCmpLeU32(src0=sgpr(sT), src1=sgpr(sSM), comment="duplicate the smaller operand"))
         module.add(SCSelectB32(dst=sgpr(sSM), src0=0, src1=1, comment="M <= N: split N, else split M"))
-        module.add(labelSplit)
 
         # ---- S along the split dim, F along the other; AID rectangles S0 x F, R = S0*F ----
         module.add(SCmpEQU32(src0=sgpr(sSM), src1=1, comment="split M?"))
