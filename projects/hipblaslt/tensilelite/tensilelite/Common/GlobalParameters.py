@@ -339,6 +339,10 @@ globalParameters["GranularityThreshold"] = 0.0
 #   PredictionTHreshold == 0: Run the single solution with best prediction value.
 globalParameters["PredictionThreshold"] = 2.0
 
+# 覆蓋寫進 ClientParameters.ini 的 client 參數，kernel 仍依 ProblemType 產生。
+# 例: {'use-bias': 0, 'use-scaleAlphaVec': 0} 讓支援 bias / scaleAlphaVec 的 kernel 以 nullptr 執行。
+globalParameters["ClientParameterOverrides"] = {}
+
 globalParameters["PristineOnGPU"] = (
     True  # use Pristine memory on TensileLite trainning verification or not
 )

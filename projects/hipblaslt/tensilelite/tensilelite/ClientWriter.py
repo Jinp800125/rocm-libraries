@@ -709,9 +709,10 @@ def writeClientConfigIni(forBenchmark, problemSizes, biasTypeArgs, factorDimArgs
     # silently masked the per-base layout when callers forgot to compute it.
     assert libraryFile, "libraryFile is required; pass the per-base TensileLibrary path"
 
+    overrides = globalParameters["ClientParameterOverrides"]
     with open(parametersFilePath, "w") as f:
         def param(key, value):
-            f.write("{}={}\n".format(key, value))
+            f.write("{}={}\n".format(key, overrides.get(key, value)))
 
         param("library-file", libraryFile)
 
