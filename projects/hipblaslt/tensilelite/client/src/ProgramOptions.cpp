@@ -113,6 +113,11 @@ namespace TensileLite
                     }
                 }
 
+                // Only the options given above are final; the defaults filled in below are not,
+                // so a config file can still set them.
+                for(auto& kv : m_vm)
+                    kv.second.set_final(true);
+
                 for(size_t i = 0; i < options.size(); i++)
                 {
                     if(!options[i].value_semantic)

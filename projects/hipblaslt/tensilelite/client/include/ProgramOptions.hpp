@@ -86,6 +86,8 @@ namespace TensileLite
             class variable_value
             {
                 std::any m_value;
+                // Given on the command line: store() does not overwrite it (boost's "final").
+                bool m_final = false;
 
             public:
                 variable_value() = default;
@@ -93,6 +95,15 @@ namespace TensileLite
                 bool empty() const
                 {
                     return !m_value.has_value();
+                }
+
+                bool is_final() const
+                {
+                    return m_final;
+                }
+                void set_final(bool final_value)
+                {
+                    m_final = final_value;
                 }
 
                 std::any& value()
@@ -597,10 +608,16 @@ namespace TensileLite
 
             variables_map parse_config_file(std::istream& is, options_description const& desc);
 
+            // Like boost: a value given on the command line wins over config files stored after
+            // it. Among config files, the later one wins.
             inline void store(variables_map const& from, variables_map& to)
             {
                 for(auto const& kv : from)
-                    to[kv.first].value() = kv.second.value();
+                {
+                    auto& dst = to[kv.first];
+                    if(!dst.is_final())
+                        dst = kv.second;
+                }
             }
 
             inline void notify(variables_map const&) {}
