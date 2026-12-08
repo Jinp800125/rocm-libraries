@@ -33,15 +33,15 @@ class ClusterTileMapping:
         """Map a cluster-block index to WorkGroup0/1/2.
 
         Blocks are ordered blockM fastest, then blockN, then batch. When the StreamK cluster
-        AID remap is on (see StreamKClusterAIDRemap), each AID owns a contiguous half of the
+        AID remap is on (see PersistentClusterAIDRemap), each AID owns a contiguous half of the
         block range, so the order picks the split: blockM fastest splits N (both GL2s read all
         of A), blockN fastest splits M (both read all of B). As in ClusterAIDRemap, the order is
         chosen at runtime to duplicate the smaller operand: M = tilesM*MT0 <= N = tilesN*MT1
         keeps blockM fastest, otherwise blockN is fastest.
         """
-        from .WorkGroupMappingAlgos import streamKClusterAIDRemapEnabled
+        from .WorkGroupMappingAlgos import persistentClusterAIDRemapEnabled
         cs, ck = kernel["ClusterDim"]
-        splitBySize = peer is not None and streamKClusterAIDRemapEnabled(kernel)
+        splitBySize = peer is not None and persistentClusterAIDRemapEnabled(kernel)
         module = Module("DataParallel cluster tileIndexToWorkGroup")
         module.addComment0("Map cluster-block index to wg0/1/2")
         with writer.allocTmpSgpr(7 if splitBySize else 4, tag="ClusterTileMapping") as tmp:

@@ -790,6 +790,7 @@ class StaticGrid(WorkAssignment):
         module.add(xccMapping(writer, kernel))
 
         # No USO prologue: bit 29 is tested in place at each divergence site.
+        from .WorkGroupMappingAlgos import PersistentClusterAIDRemap, persistentClusterAIDRemapEnabled
 
         # Cluster multicast: the host launches (Cs * clusters, Ck, 1), so after the
         # cluster remap WorkGroup0 = cluster*Cs + peerX and WorkGroup1 = peerY. Fold
@@ -806,11 +807,10 @@ class StaticGrid(WorkAssignment):
                                    comment="physical peer = peerY * Cs + peerX"))
                 module.add(SLShiftRightB32(dst=sgpr("WorkGroup0"), src=sgpr("WorkGroup0"), shiftHex=log2(cs),
                                            comment="logical StreamK worker = hardware cluster"))
-            from .WorkGroupMappingAlgos import StreamKClusterAIDRemap, streamKClusterAIDRemapEnabled
-            if streamKClusterAIDRemapEnabled(kernel):
+            if persistentClusterAIDRemapEnabled(kernel):
                 sGrid = writer.acquirePersistentConstSgpr(kernel, partition.grid)
                 module.add(writer.readbackPersistentConst(kernel, sGrid, partition.grid))
-                module.add(StreamKClusterAIDRemap(writer, kernel, sGrid))
+                module.add(PersistentClusterAIDRemap(writer, kernel, sGrid))
                 writer.releasePersistentConstSgpr(sGrid)
         elif persistentSpatialCluster(kernel):
             cs, ck = kernel["ClusterDim"]
@@ -820,6 +820,14 @@ class StaticGrid(WorkAssignment):
                                    comment="DP fold: peerX"))
                 module.add(SLShiftRightB32(dst=sgpr("WorkGroup0"), shiftHex=hex(log2(cs)), src=sgpr("WorkGroup0"),
                                            comment="DP fold: cluster"))
+                if persistentClusterAIDRemapEnabled(kernel):
+                    sGrid = writer.acquirePersistentConstSgpr(kernel, partition.grid)
+                    module.add(writer.readbackPersistentConst(kernel, sGrid, partition.grid))
+                    with writer.allocTmpSgpr(1, tag="ClusterDPWorkers") as wRes:
+                        module.add(SLShiftRightB32(dst=sgpr(wRes.idx), shiftHex=hex(log2(cs * ck)), src=sgpr(sGrid),
+                                                   comment="DP fold: clusters = PersistentGrid / (Cs*Ck)"))
+                        writer.releasePersistentConstSgpr(sGrid)
+                        module.add(PersistentClusterAIDRemap(writer, kernel, wRes.idx))
                 module.add(SLShiftLeftB32(dst=sgpr("WorkGroup0"), shiftHex=hex(log2(cs * ck)), src=sgpr("WorkGroup0"),
                                           comment="DP fold: cluster * Cs*Ck"))
                 module.add(SAddU32(dst=sgpr("WorkGroup0"), src0=sgpr("WorkGroup0"), src1=sgpr(t0),

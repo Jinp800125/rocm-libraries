@@ -21,7 +21,7 @@
 ################################################################################
 
 
-from ..ExecutionPolicy import isPersistent, isStreamKSpatialCluster
+from ..ExecutionPolicy import isPersistent
 from rocisa.code import Module, Label, ValueSet
 from rocisa.instruction import SSendMsgRtnB32
 from rocisa.container import vgpr, sgpr, SMEMModifiers, replaceHolder, EXEC,\
@@ -38,7 +38,7 @@ from rocisa.functions import scalarStaticDivideAndRemainder, sMagicDiv2, \
     vectorStaticMultiply, BranchIfNotZero, scalarUInt24DivideAndRemainder, \
     vectorUInt32CeilDivideAndRemainder
 
-from ..Common import roundUp, log2, ceilDivide, clusterEnabled
+from ..Common import roundUp, log2, ceilDivide, clusterEnabled, persistentSpatialCluster
 
 def clusterRemapEnabled(kernel):
     """True when ClusterAIDRemap is emitted. It then exits the padded work-groups of the
@@ -48,38 +48,41 @@ def clusterRemapEnabled(kernel):
             and not isPersistent(kernel) and not len(kernel["SpaceFillingAlgo"])
             and not cs & (cs - 1) and not ck & (ck - 1))
 
-def streamKClusterAIDRemapEnabled(kernel):
-    """True when StreamKClusterAIDRemap is emitted."""
-    return isStreamKSpatialCluster(kernel) and kernel["ClusterAIDMapping"] == -2
+def persistentClusterAIDRemapEnabled(kernel):
+    """True when PersistentClusterAIDRemap is emitted."""
+    return persistentSpatialCluster(kernel) and kernel["ClusterAIDMapping"] == -2
 
-def StreamKClusterAIDRemap(writer, kernel, sgprGrid):
-    """Renumber StreamK cluster workers so each AID's GL2 serves a contiguous half of them.
+def PersistentClusterAIDRemap(writer, kernel, sgprGrid):
+    """Renumber persistent cluster workers so each AID's GL2 serves a contiguous half of them.
 
-    A StreamK worker is one hardware cluster, and its worker id w alone fixes the K iterations
-    it owns (DP tiles w + k*W, then a contiguous SK range), so contiguous ids touch contiguous
-    tiles. Clusters are dispatched round-robin over 8 XCCs; XCCs [0,4) and [4,8) form the two
-    AIDs. With W workers (sgprGrid) and Wf = W - W % 8, each of the first Wf workers reads its
-    xcc from MSG_RTN_GET_SE_AID_ID and takes
+    A persistent spatial-cluster worker is one hardware cluster, id w in WorkGroup0, and w alone
+    fixes the work it owns: for StreamK the DP tiles w + k*W, then a contiguous SK range; for
+    DataParallel the cluster blocks w + k*W. Contiguous ids therefore touch contiguous blocks
+    at every step. Clusters are dispatched round-robin over 8 XCCs; XCCs [0,4) and [4,8) form
+    the two AIDs. With W workers (sgprGrid, in clusters) and Wf = W - W % 8, each of the first
+    Wf workers reads its xcc from MSG_RTN_GET_SE_AID_ID and takes
         w' = aid * Wf/2 + (w//8)*4 + xcc%4,  aid = xcc // 4
-    The last W % 8 keep their id. Everything downstream (iteration range, partial slot, fixup
-    flags) is derived from w', so it stays consistent.
+    The last W % 8 keep their id. Everything downstream (tiles, iteration range, partial slot,
+    fixup flags) is derived from w', so it stays consistent.
 
-    Each AID then owns a contiguous half of the cluster blocks; ClusterTileMapping.materialize
-    orders them so that half is a split along the dim that duplicates the smaller operand
-    (split N when M <= N, else split M), as ClusterAIDRemap does for DataParallel.
+    For StreamK each AID then owns a contiguous half of the cluster blocks;
+    ClusterTileMapping.materialize orders them so that half is a split along the dim that
+    duplicates the smaller operand (split N when M <= N, else split M), as ClusterAIDRemap does
+    for non-persistent DataParallel.
 
     As for ClusterAIDRemap, w -> w' is a bijection only if the dispatch is strictly round-robin
-    over XCCs within the launch. Otherwise two workers share a w', the K range of the missing
-    one is never computed, and the fixup of its tile waits on a flag that is never set.
+    over XCCs within the launch. Otherwise two workers share a w' and the blocks of the missing
+    one are never computed; for StreamK the fixup of its tile also waits on a flag that is never
+    set.
     """
-    module = Module("StreamKClusterAIDRemap")
-    if not streamKClusterAIDRemapEnabled(kernel):
+    module = Module("PersistentClusterAIDRemap")
+    if not persistentClusterAIDRemapEnabled(kernel):
         return module
     numXCC, xccPerAID = 8, 4
 
-    module.addComment1("remap StreamK cluster workers onto AIDs: one contiguous half of the workers per GL2")
-    labelEnd = Label(writer.labels.getNameInc("SKClusterAIDRemapEnd"), "")
-    with writer.allocTmpSgpr(3, tag="SKClusterAIDRemap") as tmp:
+    module.addComment1("remap persistent cluster workers onto AIDs: one contiguous half of the workers per GL2")
+    labelEnd = Label(writer.labels.getNameInc("ClusterWorkerAIDRemapEnd"), "")
+    with writer.allocTmpSgpr(3, tag="ClusterWorkerAIDRemap") as tmp:
         sHalf, sX, sT = tmp.idx, tmp.idx + 1, tmp.idx + 2
         module.add(SAndB32(dst=sgpr(sHalf), src0=sgpr(sgprGrid), src1=hex(~(numXCC - 1) & 0xFFFFFFFF), comment="Wf = W - W % 8"))
         module.add(SCmpGeU32(src0=sgpr("WorkGroup0"), src1=sgpr(sHalf), comment="w >= Wf: keep the id"))

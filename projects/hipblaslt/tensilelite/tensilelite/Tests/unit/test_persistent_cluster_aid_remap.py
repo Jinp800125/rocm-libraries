@@ -1,13 +1,13 @@
 # Copyright Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier: MIT
-"""Execute the emitted StreamK cluster AID worker remap on the CPU."""
+"""Execute the emitted persistent cluster AID worker remap on the CPU."""
 
 from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
 
-from tensilelite.Components.WorkGroupMappingAlgos import StreamKClusterAIDRemap, streamKClusterAIDRemapEnabled
+from tensilelite.Components.WorkGroupMappingAlgos import PersistentClusterAIDRemap, persistentClusterAIDRemapEnabled
 from rocisa.code import Label
 from rocisa.container import sgpr
 from rocisa.instruction import (
@@ -69,7 +69,7 @@ def _run(module, worker, grid, xcc):
 
 
 def _remap(grid, xccOf):
-    module = StreamKClusterAIDRemap(_Writer(), _kernel(), "skGrid")
+    module = PersistentClusterAIDRemap(_Writer(), _kernel(), "skGrid")
     return [_run(module, w, grid, xccOf(w)) for w in range(grid)]
 
 
@@ -97,10 +97,11 @@ def test_non_round_robin_dispatch_collides():
     (_kernel(), True),
     (_kernel(aid=-1), False),
     (_kernel(cluster=(1, 1)), False),
-    (_kernel(strategy="DataParallel"), False),
+    (_kernel(strategy="DataParallel"), True),
+    (_kernel(strategy="DataParallel", cluster=(1, 1)), False),
     (_kernel(assignment="DynamicWorkQueue"), False),
     (_kernel(strategy="None"), False),
 ])
-def test_enabled_only_for_streamk_static_clusters_with_hardware_aid(kernel, expected):
-    assert streamKClusterAIDRemapEnabled(kernel) is expected
-    assert bool(list(StreamKClusterAIDRemap(_Writer(), kernel, "skGrid").flatitems())) is expected
+def test_enabled_only_for_persistent_static_clusters_with_hardware_aid(kernel, expected):
+    assert persistentClusterAIDRemapEnabled(kernel) is expected
+    assert bool(list(PersistentClusterAIDRemap(_Writer(), kernel, "skGrid").flatitems())) is expected
