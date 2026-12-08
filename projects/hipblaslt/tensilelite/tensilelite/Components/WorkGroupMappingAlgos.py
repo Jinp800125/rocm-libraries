@@ -64,6 +64,10 @@ def StreamKClusterAIDRemap(writer, kernel, sgprGrid):
     The last W % 8 keep their id. Everything downstream (iteration range, partial slot, fixup
     flags) is derived from w', so it stays consistent.
 
+    Each AID then owns a contiguous half of the cluster blocks; ClusterTileMapping.materialize
+    orders them so that half is a split along the dim that duplicates the smaller operand
+    (split N when M <= N, else split M), as ClusterAIDRemap does for DataParallel.
+
     As for ClusterAIDRemap, w -> w' is a bijection only if the dispatch is strictly round-robin
     over XCCs within the launch. Otherwise two workers share a w', the K range of the missing
     one is never computed, and the fixup of its tile waits on a flag that is never set.

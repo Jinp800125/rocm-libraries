@@ -5,7 +5,7 @@
 
 from rocisa.code import Module, Label
 from rocisa.container import sgpr, ContinuousRegister
-from rocisa.instruction import SAddU32, SAndB32, SCSelectB32, SCMovB32, SCmpEQU32, SCmpGeU32, SLShiftLeftB32, SLShiftRightB32, SMinU32, SMovB32, SMulI32, SSubU32, SWaitCnt
+from rocisa.instruction import SAddU32, SAndB32, SCSelectB32, SCMovB32, SCmpEQU32, SCmpGeU32, SCmpGtU32, SLShiftLeftB32, SLShiftRightB32, SMinU32, SMovB32, SMulI32, SSubU32, SWaitCnt
 from rocisa.functions import scalarUInt32DivideAndRemainder
 from ..Common import log2, persistentSpatialCluster
 
@@ -30,10 +30,21 @@ class ClusterTileMapping:
 
     @staticmethod
     def materialize(writer, kernel, sTmp, *, peer=None):
+        """Map a cluster-block index to WorkGroup0/1/2.
+
+        Blocks are ordered blockM fastest, then blockN, then batch. When the StreamK cluster
+        AID remap is on (see StreamKClusterAIDRemap), each AID owns a contiguous half of the
+        block range, so the order picks the split: blockM fastest splits N (both GL2s read all
+        of A), blockN fastest splits M (both read all of B). As in ClusterAIDRemap, the order is
+        chosen at runtime to duplicate the smaller operand: M = tilesM*MT0 <= N = tilesN*MT1
+        keeps blockM fastest, otherwise blockN is fastest.
+        """
+        from .WorkGroupMappingAlgos import streamKClusterAIDRemapEnabled
         cs, ck = kernel["ClusterDim"]
+        splitBySize = peer is not None and streamKClusterAIDRemapEnabled(kernel)
         module = Module("DataParallel cluster tileIndexToWorkGroup")
         module.addComment0("Map cluster-block index to wg0/1/2")
-        with writer.allocTmpSgpr(4, tag="ClusterTileMapping") as tmp:
+        with writer.allocTmpSgpr(7 if splitBySize else 4, tag="ClusterTileMapping") as tmp:
             sPeer, sBlocksM, sBlocksMN, sRem = tmp.idx, tmp.idx + 1, tmp.idx + 2, tmp.idx + 3
             if peer is None:
                 module.add(SAndB32(dst=sgpr(sPeer), src0=sgpr(sTmp), src1=hex(cs * ck - 1), comment="peer = index % (Cs*Ck)"))
@@ -44,13 +55,27 @@ class ClusterTileMapping:
             module.add(SLShiftRightB32(dst=sgpr(sBlocksM), shiftHex=hex(log2(cs)), src=sgpr(sBlocksM), comment="blocksM = ceil(nWG0 / Cs)"))
             module.add(SAddU32(dst=sgpr(sBlocksMN), src0=sgpr("NumWorkGroups1"), src1=hex(ck - 1)))
             module.add(SLShiftRightB32(dst=sgpr(sBlocksMN), shiftHex=hex(log2(ck)), src=sgpr(sBlocksMN), comment="blocksN = ceil(nWG1 / Ck)"))
+            sFast = sBlocksM
+            if splitBySize:
+                sBlocksN, sFast, sSwap = tmp.idx + 4, tmp.idx + 5, tmp.idx + 6
+                module.add(SMovB32(dst=sgpr(sBlocksN), src=sgpr(sBlocksMN), comment="blocksN"))
+                module.add(SMulI32(dst=sgpr(sFast), src0=sgpr("NumWorkGroups0"), src1=kernel["MacroTile0"], comment="M (A rows)"))
+                module.add(SMulI32(dst=sgpr(sSwap), src0=sgpr("NumWorkGroups1"), src1=kernel["MacroTile1"], comment="N (B cols)"))
+                module.add(SCmpGtU32(src0=sgpr(sFast), src1=sgpr(sSwap), comment="M > N: split M, duplicate the smaller B"))
+                module.add(SCSelectB32(dst=sgpr(sSwap), src0=1, src1=0, comment="1: blockN fastest"))
+                module.add(SCSelectB32(dst=sgpr(sFast), src0=sgpr(sBlocksN), src1=sgpr(sBlocksM), comment="blocks along the fastest dim"))
             module.add(SMulI32(dst=sgpr(sBlocksMN), src0=sgpr(sBlocksMN), src1=sgpr(sBlocksM), comment="blocks per batch"))
             tmpVgpr = writer.vgprPool.checkOut(2, 'div')
             tmpVgprRes = ContinuousRegister(idx=tmpVgpr, size=2)
             module.add(scalarUInt32DivideAndRemainder(qReg='WorkGroup2', dReg=sTmp, divReg=sBlocksMN, rReg=sRem, tmpVgprRes=tmpVgprRes, wavewidth=kernel['WavefrontSize'], doRemainder=True, comment='block // blocksM*blocksN'))
-            module.add(scalarUInt32DivideAndRemainder(qReg='WorkGroup1', dReg=sRem, divReg=sBlocksM, rReg='WorkGroup0', tmpVgprRes=tmpVgprRes, wavewidth=kernel['WavefrontSize'], doRemainder=True, comment='block // blocksM'))
+            module.add(scalarUInt32DivideAndRemainder(qReg='WorkGroup1', dReg=sRem, divReg=sFast, rReg='WorkGroup0', tmpVgprRes=tmpVgprRes, wavewidth=kernel['WavefrontSize'], doRemainder=True, comment='block // blocks along the fastest dim'))
             tmpVgprRes = None
             writer.vgprPool.checkIn(tmpVgpr)
+            if splitBySize:
+                module.add(SCmpEQU32(src0=sgpr(sSwap), src1=1, comment="blockN fastest?"))
+                module.add(SMovB32(dst=sgpr(sFast), src=sgpr("WorkGroup0")))
+                module.add(SCSelectB32(dst=sgpr("WorkGroup0"), src0=sgpr("WorkGroup1"), src1=sgpr("WorkGroup0"), comment="blockM"))
+                module.add(SCSelectB32(dst=sgpr("WorkGroup1"), src0=sgpr(sFast), src1=sgpr("WorkGroup1"), comment="blockN"))
             module.add(SLShiftLeftB32(dst=sgpr("WorkGroup0"), shiftHex=hex(log2(cs)), src=sgpr("WorkGroup0"), comment="blockM * Cs"))
             module.add(SAndB32(dst=sgpr(sRem), src0=sgpr(sPeer), src1=hex(cs - 1), comment="peerX"))
             module.add(SAddU32(dst=sgpr("WorkGroup0"), src0=sgpr("WorkGroup0"), src1=sgpr(sRem), comment="M tile = blockM*Cs + peerX"))
