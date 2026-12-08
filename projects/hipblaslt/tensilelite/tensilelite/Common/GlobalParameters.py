@@ -747,6 +747,8 @@ defaultBenchmarkCommonParameters = [
     # half of the cluster grid. -1 disables;
     # -2 reads each cluster's XCC from the hardware. When active, the runtime
     # WorkGroupMapping orders clusters inside each half in bands of |WGM| clusters.
+    # StreamK/StaticGrid cluster kernels instead renumber their workers, so each AID
+    # owns a contiguous half of the K-iteration space.
     {"ClusterAIDMapping": [-1]},
     {"HalfPLR": [0]},
     {"TDMIterateMode": [0]}

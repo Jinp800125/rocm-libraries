@@ -21,7 +21,7 @@
 ################################################################################
 
 
-from ..ExecutionPolicy import isPersistent
+from ..ExecutionPolicy import isPersistent, isStreamKSpatialCluster
 from rocisa.code import Module, Label, ValueSet
 from rocisa.instruction import SSendMsgRtnB32
 from rocisa.container import vgpr, sgpr, SMEMModifiers, replaceHolder, EXEC,\
@@ -47,6 +47,53 @@ def clusterRemapEnabled(kernel):
     return (clusterEnabled(kernel["ClusterDim"]) and kernel["ClusterAIDMapping"] != -1
             and not isPersistent(kernel) and not len(kernel["SpaceFillingAlgo"])
             and not cs & (cs - 1) and not ck & (ck - 1))
+
+def streamKClusterAIDRemapEnabled(kernel):
+    """True when StreamKClusterAIDRemap is emitted."""
+    return isStreamKSpatialCluster(kernel) and kernel["ClusterAIDMapping"] == -2
+
+def StreamKClusterAIDRemap(writer, kernel, sgprGrid):
+    """Renumber StreamK cluster workers so each AID's GL2 serves a contiguous half of them.
+
+    A StreamK worker is one hardware cluster, and its worker id w alone fixes the K iterations
+    it owns (DP tiles w + k*W, then a contiguous SK range), so contiguous ids touch contiguous
+    tiles. Clusters are dispatched round-robin over 8 XCCs; XCCs [0,4) and [4,8) form the two
+    AIDs. With W workers (sgprGrid) and Wf = W - W % 8, each of the first Wf workers reads its
+    xcc from MSG_RTN_GET_SE_AID_ID and takes
+        w' = aid * Wf/2 + (w//8)*4 + xcc%4,  aid = xcc // 4
+    The last W % 8 keep their id. Everything downstream (iteration range, partial slot, fixup
+    flags) is derived from w', so it stays consistent.
+
+    As for ClusterAIDRemap, w -> w' is a bijection only if the dispatch is strictly round-robin
+    over XCCs within the launch. Otherwise two workers share a w', the K range of the missing
+    one is never computed, and the fixup of its tile waits on a flag that is never set.
+    """
+    module = Module("StreamKClusterAIDRemap")
+    if not streamKClusterAIDRemapEnabled(kernel):
+        return module
+    numXCC, xccPerAID = 8, 4
+
+    module.addComment1("remap StreamK cluster workers onto AIDs: one contiguous half of the workers per GL2")
+    labelEnd = Label(writer.labels.getNameInc("SKClusterAIDRemapEnd"), "")
+    with writer.allocTmpSgpr(3, tag="SKClusterAIDRemap") as tmp:
+        sHalf, sX, sT = tmp.idx, tmp.idx + 1, tmp.idx + 2
+        module.add(SAndB32(dst=sgpr(sHalf), src0=sgpr(sgprGrid), src1=hex(~(numXCC - 1) & 0xFFFFFFFF), comment="Wf = W - W % 8"))
+        module.add(SCmpGeU32(src0=sgpr("WorkGroup0"), src1=sgpr(sHalf), comment="w >= Wf: keep the id"))
+        module.add(SCBranchSCC1(labelName=labelEnd.getLabelName()))
+        module.add(SSendMsgRtnB32(dst=sgpr(sX), src=135, comment="MSG_RTN_GET_SE_AID_ID, [31:16] = XCC"))
+        module.add(SWaitCnt(kmcnt=0, comment="wait SE_AID_ID"))
+        module.add(SLShiftRightB32(dst=sgpr(sX), shiftHex=hex(16), src=sgpr(sX)))
+        module.add(SAndB32(dst=sgpr(sX), src0=sgpr(sX), src1=hex(numXCC - 1), comment="xcc from hardware"))
+        module.add(SLShiftRightB32(dst=sgpr(sHalf), shiftHex=hex(1), src=sgpr(sHalf), comment="Wf / 2"))
+        module.add(SLShiftRightB32(dst=sgpr(sT), shiftHex=hex(log2(xccPerAID)), src=sgpr(sX), comment="aid"))
+        module.add(SMulI32(dst=sgpr(sT), src0=sgpr(sT), src1=sgpr(sHalf), comment="aid * Wf/2"))
+        module.add(SAndB32(dst=sgpr(sX), src0=sgpr(sX), src1=hex(xccPerAID - 1), comment="xcc % 4"))
+        module.add(SAddU32(dst=sgpr(sT), src0=sgpr(sT), src1=sgpr(sX), comment="aid * Wf/2 + xcc % 4"))
+        module.add(SLShiftRightB32(dst=sgpr("WorkGroup0"), shiftHex=hex(log2(numXCC)), src=sgpr("WorkGroup0"), comment="w // 8"))
+        module.add(SLShiftLeftB32(dst=sgpr("WorkGroup0"), shiftHex=hex(log2(xccPerAID)), src=sgpr("WorkGroup0"), comment="(w // 8) * 4"))
+        module.add(SAddU32(dst=sgpr("WorkGroup0"), src0=sgpr("WorkGroup0"), src1=sgpr(sT), comment="w' = aid*Wf/2 + (w//8)*4 + xcc%4"))
+    module.add(labelEnd)
+    return module
 
 def scalarUInt24DivideAndRemainderPair(qReg, dReg, divReg, rReg, tmpVgprRes, wavewidth, doRemainder=True, doQuotient=True):
 
