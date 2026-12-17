@@ -530,15 +530,12 @@ def ClusterAIDRemap(writer, kernel, sgprWGM, sgprInternalArgs1):
 
     module.addComment1("remap clusters onto AIDs: one contiguous part of the cluster grid per GL2")
     labelEnd      = Label(writer.labels.getNameInc("ClusterAIDRemapEnd"), "")
-    labelSplitDim = Label(writer.labels.getNameInc("ClusterAIDSplitDim"), "")
+    labelOrder    = Label(writer.labels.getNameInc("ClusterAIDOrder"), "")
     labelSplitM   = Label(writer.labels.getNameInc("ClusterAIDSplitM"), "")
     labelSplitN   = Label(writer.labels.getNameInc("ClusterAIDSplitN"), "")
     labelApply    = Label(writer.labels.getNameInc("ClusterAIDApply"), "")
 
-    # BandN / BandM set up F and S for split N / split M, then both fall into Band
-    labelBand   = Label(writer.labels.getNameInc("ClusterAIDBand"), "")
-    labelBandN  = Label(writer.labels.getNameInc("ClusterAIDBandN"), "")
-    labelBandM  = Label(writer.labels.getNameInc("ClusterAIDBandM"), "")
+    labelBand     = Label(writer.labels.getNameInc("ClusterAIDBand"), "")
 
     # 7 sgprs: l and B are handed from the l computation to the split / band code in sL and sB,
     # the new (cx, cy) to labelApply in sP / sT; each phase reuses the rest by lifetime (below).
@@ -566,13 +563,22 @@ def ClusterAIDRemap(writer, kernel, sgprWGM, sgprInternalArgs1):
             module.add(SCmpEQU32(src0=sgpr(sT), src1=1, comment="GSU == 1?"))
             module.add(SCBranchSCC0(labelName=labelEnd.getLabelName()))
         # Cx / Cy are recomputed from NumWorkGroups0/1 where needed instead of held across the remap.
-        def loadClusterGrid():
-            module.add(SAddU32(dst=sgpr(sCx), src0=sgpr("NumWorkGroups0"), src1=cs - 1))
-            module.add(SLShiftRightB32(dst=sgpr(sCx), shiftHex=hex(log2cs), src=sgpr(sCx), comment="Cx = ceil(tilesM / Cs)"))
-            module.add(SAddU32(dst=sgpr(sCy), src0=sgpr("NumWorkGroups1"), src1=ck - 1))
-            module.add(SLShiftRightB32(dst=sgpr(sCy), shiftHex=hex(log2ck), src=sgpr(sCy), comment="Cy = ceil(tilesN / Ck)"))
+        def loadCx(dst):
+            module.add(SAddU32(dst=sgpr(dst), src0=sgpr("NumWorkGroups0"), src1=cs - 1))
+            module.add(SLShiftRightB32(dst=sgpr(dst), shiftHex=hex(log2cs), src=sgpr(dst), comment="Cx = ceil(tilesM / Cs)"))
 
-        loadClusterGrid()
+        def loadCy(dst):
+            module.add(SAddU32(dst=sgpr(dst), src0=sgpr("NumWorkGroups1"), src1=ck - 1))
+            module.add(SLShiftRightB32(dst=sgpr(dst), shiftHex=hex(log2ck), src=sgpr(dst), comment="Cy = ceil(tilesN / Ck)"))
+
+        # split N (cut along cy) when M <= N: duplicate the smaller operand
+        def compareSplitN(sM, sN):
+            module.add(SMulI32(dst=sgpr(sM), src0=sgpr("NumWorkGroups0"), src1=kernel["MacroTile0"], comment="M (A rows)"))
+            module.add(SMulI32(dst=sgpr(sN), src0=sgpr("NumWorkGroups1"), src1=kernel["MacroTile1"], comment="N (B cols)"))
+            module.add(SCmpLeU32(src0=sgpr(sM), src1=sgpr(sN), comment="split N if M <= N"))
+
+        loadCx(sCx)
+        loadCy(sCy)
         module.add(SMulI32(dst=sgpr(sB), src0=sgpr(sCx), src1=sgpr(sCy), comment="Nc"))
 
         # ---- dispatch id c of this cluster; keep only the peer position in WorkGroup0/1 ----
@@ -586,7 +592,7 @@ def ClusterAIDRemap(writer, kernel, sgprWGM, sgprInternalArgs1):
         # ---- AIDs and XCCs of the partition; without two AIDs keep l = c, B = Nc ----
         module.add(SLShiftRightB32(dst=sgpr(sT), shiftHex=hex(22), src=sgpr(sgprInternalArgs1), comment="AIDs in the partition [31:22]"))
         module.add(SCmpEQU32(src0=sgpr(sT), src1=2, comment="two AIDs?"))
-        module.add(SCBranchSCC0(labelName=labelSplitDim.getLabelName()))
+        module.add(SCBranchSCC0(labelName=labelOrder.getLabelName()))
         loadClusterNumXCC(module, sS, sgprInternalArgs1)
         module.add(divide(sJ, sL, sS, sR))
 
@@ -637,19 +643,12 @@ def ClusterAIDRemap(writer, kernel, sgprWGM, sgprInternalArgs1):
         module.add(SAddU32(dst=sgpr(sL), src0=sgpr(sL), src1=sgpr(sJ), comment="l = aid ? B + c - A : A"))
         module.add(SSubU32(dst=sgpr(sB), src0=sgpr(sB), src1=sgpr(sT), comment="B = AID0 clusters"))
 
-        # ---- choose the split dim (split N along cy, split M along cx) ----
-        module.add(labelSplitDim)
-        loadClusterGrid()
-        module.add(SMulI32(dst=sgpr(sT), src0=sgpr("NumWorkGroups0"), src1=kernel["MacroTile0"], comment="M (A rows)"))
-        module.add(SMulI32(dst=sgpr(sP), src0=sgpr("NumWorkGroups1"), src1=kernel["MacroTile1"], comment="N (B cols)"))
-        module.add(SCmpLeU32(src0=sgpr(sT), src1=sgpr(sP), comment="duplicate the smaller operand"))
-        module.add(SCBranchSCC0(labelName=labelSplitM.getLabelName()))
-
-        def skipToBandIfWGM(label):
-            # Branch to the band path only if H = |WGM| > 1; otherwise fall through to row-major.
-            module.add(SAbsI32(dst=sgpr(sT), src=sgpr(sgprWGM), comment="H = |WGM|"))
-            module.add(SCmpGtU32(src0=sgpr(sT), src1=1, comment="WGM bands inside the half?"))
-            module.add(SCBranchSCC1(labelName=label.getLabelName()))
+        # ---- runtime WGM: |WGM| > 1 bands inside the halves, otherwise row-major ----
+        # sCx / sCy were reused while l was computed; each path reloads what it needs.
+        module.add(labelOrder)
+        module.add(SAbsI32(dst=sgpr(sT), src=sgpr(sgprWGM), comment="H = |WGM|"))
+        module.add(SCmpGtU32(src0=sgpr(sT), src1=1, comment="WGM bands inside the half?"))
+        module.add(SCBranchSCC1(labelName=labelBand.getLabelName()))
 
         def wgmBandedOrder():
             # in: sCx = F, sCy = S, sB = B, sL = l, sS = 0 (split N) / 1 (split M); out: sP = cx, sT = cy
@@ -723,29 +722,28 @@ def ClusterAIDRemap(writer, kernel, sgprWGM, sgprInternalArgs1):
             module.add(SCSelectB32(dst=sgpr(sT), src0=sgpr(sCy), src1=sgpr(sL), comment="cy"))
             module.add(SCSelectB32(dst=sgpr(sP), src0=sgpr(sL), src1=sgpr(sCy), comment="cx"))
 
-        # split N halves along cy with F = Cx; split M halves along cx with F = Cy.
-        # Both leave sP = new cx, sT = new cy for labelApply. Each branch checks the runtime WGM
-        # first: band order goes to BandN / BandM, otherwise row-major.
+        # row-major over the whole grid: split N gives (cy, cx) = divmod(l, Cx), split M
+        # (cx, cy) = divmod(l, Cy). Both leave sP = new cx, sT = new cy for labelApply.
+        compareSplitN(sT, sP)
+        module.add(SCBranchSCC0(labelName=labelSplitM.getLabelName()))
         module.add(labelSplitN)
-        skipToBandIfWGM(labelBandN)
+        loadCx(sCx)
         module.add(divide(sT, sL, sCx, sP))
         module.add(SBranch(labelName=labelApply.getLabelName()))
         module.add(labelSplitM)
-        skipToBandIfWGM(labelBandM)
+        loadCy(sCy)
         module.add(divide(sP, sL, sCy, sT))
         module.add(SBranch(labelName=labelApply.getLabelName()))
 
-        # wgmBandedOrder inputs: sCx = F (undivided dim), sCy = S (length of the split dim),
-        # sS = split direction.
-        module.add(labelBandN)
-        module.add(SMovB32(dst=sgpr(sS), src=0, comment="split N"))
-        module.add(SBranch(labelName=labelBand.getLabelName()))
-        module.add(labelBandM)
-        module.add(SMovB32(dst=sgpr(sT), src=sgpr(sCx)))
-        module.add(SMovB32(dst=sgpr(sCx), src=sgpr(sCy), comment="F = Cy"))
-        module.add(SMovB32(dst=sgpr(sCy), src=sgpr(sT), comment="S = Cx"))
-        module.add(SMovB32(dst=sgpr(sS), src=1, comment="split M"))
+        # band order: split N halves along cy with F = Cx, S = Cy; split M halves along cx with
+        # F = Cy, S = Cx. s_cselect keeps SCC, so one compare picks the direction, F and S.
         module.add(labelBand)
+        loadCx(sT)
+        loadCy(sP)
+        compareSplitN(sS, sCx)
+        module.add(SCSelectB32(dst=sgpr(sS), src0=0, src1=1, comment="sS = 0 split N / 1 split M"))
+        module.add(SCSelectB32(dst=sgpr(sCx), src0=sgpr(sT), src1=sgpr(sP), comment="sCx = F"))
+        module.add(SCSelectB32(dst=sgpr(sCy), src0=sgpr(sP), src1=sgpr(sT), comment="sCy = S"))
         wgmBandedOrder()
         writer.vgprPool.checkIn(tmpVgpr)
 
